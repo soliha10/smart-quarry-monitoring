@@ -1,9 +1,11 @@
 /**
  * GIS map: the national programme objects, and the К-07 object view with the orthophoto of the latest
  * survey, the approved contour, the actual pit edge, the zone requiring a check, the survey zone and route,
- * events and the live drone.
+ * events and the live drone. In 3D the map drapes everything over real relief (AWS Terrain Tiles) with
+ * Sentinel-2 cloudless imagery; inside the К-07 square the surveyed pit is stitched into the relief
+ * (quarryDem.ts) under the synthetic orthophoto of the survey.
  */
-import maplibregl, { type GeoJSONSource, type ImageSource, type StyleSpecification } from "maplibre-gl";
+import maplibregl, { type GeoJSONSource, type ImageSource, type RasterDEMTileSource, type StyleSpecification } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { useEffect, useRef, useState } from "react";
 import { cycleOf, K07_CENTER, objects } from "@/data/objects";
@@ -11,6 +13,7 @@ import { fromLocal, type LngLat, type XY } from "@/lib/geo";
 import { APPROVED, deviation, pitEdge } from "@/quarry/analysis";
 import { AREA, type Epoch } from "@/quarry/model";
 import { useOrtho } from "@/quarry/bake";
+import { demTiles, registerQuarryDem } from "./quarryDem";
 import { flightPath, poseAt } from "@/sim/flight";
 import { useApp, type Payload } from "@/store/app";
 
@@ -37,6 +40,38 @@ function nationalBounds(): [LngLat, LngLat] {
   ];
 }
 const FIT_PADDING = { top: 64, bottom: 36, left: 44, right: 44 };
+/** Pitched views lose sight of the far edge, so the national fit keeps more room at the top. */
+const FIT_PADDING_3D = { top: 120, bottom: 30, left: 44, right: 44 };
+const DEM = { tileSize: 256, maxzoom: 15, encoding: "terrarium" as const, attribution: "Terrain Tiles: Mapzen, AWS Open Data" };
+const SATELLITE = {
+  type: "raster" as const,
+  tiles: ["https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2020_3857/default/g/{z}/{y}/{x}.jpg"],
+  tileSize: 256,
+  maxzoom: 14,
+  attribution: "Sentinel-2 cloudless 2020 by EOX (contains modified Copernicus Sentinel data 2020)",
+};
+const NATIONAL_PITCH = 38;
+const OBJECT_CAMERA = { flat: { zoom: 14.1, pitch: 0, bearing: 0 }, relief: { zoom: 14.3, pitch: 60, bearing: -28 } };
+
+/** Satellite imagery, hillshade and the elevation model, added on first use and toggled afterwards. */
+function setRelief(map: maplibregl.Map, on: boolean, epoch: Epoch) {
+  if (on && !map.getSource("dem")) {
+    registerQuarryDem();
+    const below = map.getStyle().layers.find((l) => l.type === "symbol")?.id;
+    map.addSource("sat", SATELLITE);
+    map.addLayer({ id: "sat", type: "raster", source: "sat", paint: { "raster-brightness-max": 0.88, "raster-saturation": -0.1, "raster-fade-duration": 200 } }, below);
+    map.addSource("dem", { type: "raster-dem", tiles: demTiles(epoch), ...DEM });
+    map.addSource("dem-shade", { type: "raster-dem", tiles: demTiles(epoch), ...DEM });
+    map.addLayer({ id: "shade", type: "hillshade", source: "dem-shade", paint: { "hillshade-exaggeration": 0.35, "hillshade-shadow-color": "#0b1020" } }, below);
+  }
+  for (const id of ["sat", "shade"]) if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", on ? "visible" : "none");
+  map.setTerrain(on ? { source: "dem", exaggeration: 1.5 } : null);
+}
+
+function showNational(map: maplibregl.Map, relief: boolean, duration: number) {
+  const cam = map.cameraForBounds(nationalBounds(), { padding: relief ? FIT_PADDING_3D : FIT_PADDING });
+  if (cam) map.easeTo({ ...cam, bearing: 0, pitch: relief ? NATIONAL_PITCH : 0, duration });
+}
 const CYCLE_COLOR = { OK: "#22c55e", DUE: "#f59e0b", OVERDUE: "#ef4444" };
 
 export interface QuarryMapProps {
@@ -44,6 +79,8 @@ export interface QuarryMapProps {
   epoch?: Epoch;
   layers?: { ortho?: boolean; boundary?: boolean; edge?: boolean; deviation?: boolean; events?: boolean };
   route?: Payload | null;
+  /** Real relief and satellite imagery under the layers (pitched camera). */
+  relief?: boolean;
   onObject?: (id: string) => void;
   onEvent?: (id: string) => void;
   className?: string;
@@ -55,19 +92,31 @@ export function QuarryMap(props: QuarryMapProps) {
   const [ready, setReady] = useState(false);
   const drone = useRef<maplibregl.Marker | null>(null);
   const propsRef = useRef(props);
+  /** Survey epoch the stitched elevation tiles were made for. */
+  const demEpoch = useRef<Epoch | null>(null);
   propsRef.current = props;
 
   useEffect(() => {
     let disposed = false;
     baseStyle().then((style) => {
       if (disposed || !el.current) return;
-      const map = new maplibregl.Map({ container: el.current, style, ...(props.view === "national" ? { bounds: nationalBounds(), fitBoundsOptions: { padding: FIT_PADDING } } : { center: K07_CENTER, zoom: 14.1 }), attributionControl: { compact: true } });
+      const cam = props.relief ? OBJECT_CAMERA.relief : OBJECT_CAMERA.flat;
+      const map = new maplibregl.Map({
+        container: el.current,
+        style,
+        ...(props.view === "national" ? { bounds: nationalBounds(), fitBoundsOptions: { padding: FIT_PADDING } } : { center: K07_CENTER, ...cam }),
+        maxPitch: 70,
+        attributionControl: { compact: true },
+      });
       mapRef.current = map;
-      map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
+      map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
       map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-left");
       map.on("load", () => {
         if (disposed) return;
         const h = AREA / 2;
+        demEpoch.current = propsRef.current.epoch ?? useApp.getState().epoch;
+        setRelief(map, !!propsRef.current.relief, demEpoch.current);
+        if (propsRef.current.relief && propsRef.current.view === "national") showNational(map, true, 0);
         map.addSource("ortho", { type: "image", url: BLANK, coordinates: [ll([-h, h]), ll([h, h]), ll([h, -h]), ll([-h, -h])] });
         map.addLayer({ id: "ortho", type: "raster", source: "ortho", paint: { "raster-fade-duration": 0 } });
         map.addSource("lines", { type: "geojson", data: fc([]) });
@@ -163,12 +212,30 @@ export function QuarryMap(props: QuarryMapProps) {
     return () => clearInterval(t);
   }, [ready]);
 
+  const relief = !!props.relief;
+  // the stitched pit follows the shown survey epoch
   useEffect(() => {
     const map = mapRef.current;
     if (!ready || !map) return;
-    if (props.view === "national") map.fitBounds(nationalBounds(), { padding: FIT_PADDING, duration: 1200 });
-    else map.flyTo({ center: K07_CENTER, zoom: 14.1, duration: 1200 });
-  }, [ready, props.view]);
+    if (!map.getSource("dem") || demEpoch.current === epoch) return;
+    demEpoch.current = epoch;
+    for (const id of ["dem", "dem-shade"]) (map.getSource(id) as RasterDEMTileSource).setTiles(demTiles(epoch));
+  }, [ready, epoch]);
+  const shown = useRef({ view: props.view, relief });
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!ready || !map) return;
+    if (shown.current.relief !== relief) {
+      if (!map.getSource("dem")) demEpoch.current = epoch;
+      setRelief(map, relief, demEpoch.current ?? epoch);
+    }
+    if (shown.current.view === props.view && shown.current.relief === relief) return;
+    // national -> object in 3D: a longer flight down to the pit
+    const fly = shown.current.view === "national" && props.view === "object" && relief;
+    shown.current = { view: props.view, relief };
+    if (props.view === "national") showNational(map, relief, 1200);
+    else map.flyTo({ center: K07_CENTER, ...(relief ? OBJECT_CAMERA.relief : OBJECT_CAMERA.flat), duration: fly ? 4200 : 1200, curve: fly ? 1.6 : 1.42, essential: true });
+  }, [ready, props.view, relief]);
 
   // The card can change size without a window resize (layout, sidebar); keep the map filling it and,
   // in the national view, keep every object in sight.
@@ -177,11 +244,11 @@ export function QuarryMap(props: QuarryMapProps) {
     if (!ready || !map || !el.current) return;
     const ro = new ResizeObserver(() => {
       map.resize();
-      if (props.view === "national") map.fitBounds(nationalBounds(), { padding: FIT_PADDING, duration: 0 });
+      if (props.view === "national") showNational(map, relief, 0);
     });
     ro.observe(el.current);
     return () => ro.disconnect();
-  }, [ready, props.view]);
+  }, [ready, props.view, relief]);
 
   return <div ref={el} className={props.className ?? "h-full w-full"} />;
 }

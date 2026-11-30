@@ -43,7 +43,7 @@ export function Dashboard() {
         {/* keeps its own height (not stretched by the right column); the map fits every object */}
         <Card className="self-start overflow-hidden" title={t("dash.national")}>
           <div className="relative h-[540px]">
-            <QuarryMap view="national" onObject={(id) => id === "K-07" && nav("/map")} />
+            <QuarryMap view="national" relief onObject={(id) => id === "K-07" && nav("/map?fly=1")} />
             <div className="absolute left-3 top-3 flex gap-3 rounded-md bg-black/60 px-2.5 py-1.5 text-[11px] text-white/85">
               {[["#22c55e", "cyc.OK"], ["#f59e0b", "cyc.DUE"], ["#ef4444", "cyc.OVERDUE"]].map(([c, k]) => (
                 <span key={k} className="flex items-center gap-1">

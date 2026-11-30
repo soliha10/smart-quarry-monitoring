@@ -92,9 +92,9 @@ export function DemoRunner() {
         await wait(6000);
 
         cap(1, "demo.t1", "demo.c1");
-        nav("/map");
+        nav("/map?fly=1");
         say("live.map");
-        await wait(5000);
+        await wait(7000);
         nav("/surveys?id=s41&cam=chase");
         follow(() => surveyLine("s41"));
         await wait(3000);
